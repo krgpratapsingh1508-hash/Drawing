@@ -1746,58 +1746,111 @@ def _open_on_white(raw):
     return bg.convert("RGB")
 
 
-def word_photo_sheet(raw, words, size=20, contrast=1.4, invert=False, title="Word Photo"):
-    """Photo ko aapke diye words se banata hai: photo ke gehre hisse me bade akshar,
-    halke hisse me chhote akshar, safed hisse me kuch nahi."""
+def _subject_mask(rgb):
+    """Beech wali cheez/insaan ko background se alag karta hai (OpenCV GrabCut). 1 = cheez, 0 = background."""
+    small = rgb.copy()
+    small.thumbnail((480, 480))
+    a = np.asarray(small)[:, :, ::-1].copy()
+    h, w = a.shape[:2]
+    mask = np.full((h, w), cv2.GC_PR_BGD, np.uint8)
+    # andaaza: beech me sir, niche kandhe/shareer (portrait photo ke liye)
+    cv2.ellipse(mask, (w // 2, int(h * 0.38)), (int(w * 0.27), int(h * 0.30)), 0, 0, 360, cv2.GC_PR_FGD, -1)
+    cv2.ellipse(mask, (w // 2, h), (int(w * 0.46), int(h * 0.46)), 0, 0, 360, cv2.GC_PR_FGD, -1)
+    cv2.ellipse(mask, (w // 2, int(h * 0.42)), (int(w * 0.09), int(h * 0.11)), 0, 0, 360, cv2.GC_FGD, -1)
+    cv2.rectangle(mask, (w // 3, int(h * 0.82)), (2 * w // 3, h), cv2.GC_FGD, -1)
+    edge = max(2, int(w * 0.03))
+    mask[:edge, :] = cv2.GC_BGD                               # upar aur upri kinare pakka background
+    mask[:h // 2, :edge] = cv2.GC_BGD
+    mask[:h // 2, -edge:] = cv2.GC_BGD
+    cv2.setRNGSeed(0)
+    cv2.grabCut(a, mask, None, np.zeros((1, 65)), np.zeros((1, 65)), 5, cv2.GC_INIT_WITH_MASK)
+    m = np.where((mask == cv2.GC_FGD) | (mask == cv2.GC_PR_FGD), 255, 0).astype(np.uint8)
+    if not 0.05 < m.mean() / 255 < 0.95:                     # pehchan nahi hui -> photo waise hi rehne do
+        return None
+    m = Image.fromarray(m).resize(rgb.size, Image.BILINEAR).filter(ImageFilter.GaussianBlur(2))
+    return np.asarray(m, dtype=np.float32)[:, :, None] / 255.0
+
+
+def _prepare_photo(rgb, contrast):
+    """Photo ko saaf, roshan aur tez banata hai taaki words me chehra pehchana jaye."""
+    rgb = ImageOps.autocontrast(rgb, cutoff=1, preserve_tone=True)
+    mean = np.clip(np.asarray(rgb.convert("L"), dtype=np.float32).mean() / 255.0, 0.05, 0.95)
+    gamma = float(np.clip(math.log(0.52) / math.log(mean), 0.6, 1.25))   # andheri photo apne aap roshan
+    a = np.power(np.asarray(rgb, dtype=np.float32) / 255.0, gamma)
+    rgb = Image.fromarray((a * 255).astype(np.uint8))
+    if HAS_CV2:                                              # chehre ke andar ka farak ubharo
+        lab = cv2.cvtColor(np.asarray(rgb), cv2.COLOR_RGB2LAB)
+        lab[:, :, 0] = cv2.createCLAHE(clipLimit=1.1, tileGridSize=(8, 8)).apply(lab[:, :, 0])
+        rgb = Image.fromarray(cv2.cvtColor(lab, cv2.COLOR_LAB2RGB))
+    rgb = rgb.filter(ImageFilter.UnsharpMask(radius=4, percent=70, threshold=3))
+    a = np.asarray(rgb, dtype=np.float32) / 255.0
+    return np.clip((a - 0.5) * contrast + 0.5, 0, 1)
+
+
+def _word_mask(words, w, h, size):
+    """Poore area me words ki line-dar-line likhai (safed = akshar)."""
+    big = Image.new("L", (w * S, h * S), 0)
+    dr = ImageDraw.Draw(big)
+    fs = size * S
+    items = []
+    for word in words:
+        deva = any("\u0900" <= ch <= "\u097f" for ch in word)
+        font = get_hindi_font(fs) if (deva and HAS_HINDI) else get_font(fs)
+        text = word if deva else word.upper()                # bade akshar = zyada bhari, saaf photo
+        items.append((text, font, font.getlength(text)))
+    gap, step = fs * 0.22, fs * 0.88
+    idx, row, y = 0, 0, step / 2
+    while y < h * S + step / 2:
+        x = -((row * 0.37) % 1) * fs * 3                     # har line thodi khiski hui
+        while x < w * S:
+            text, font, length = items[idx % len(items)]
+            dr.text((x, y), text, fill=255, font=font, anchor="lm", stroke_width=1, stroke_fill=255)
+            x += length + gap
+            idx += 1
+        y += step
+        row += 1
+    return np.asarray(big.resize((w, h), Image.LANCZOS), dtype=np.float32)[:, :, None] / 255.0
+
+
+def word_photo_sheet(raw, words, size=14, style="color", clarity=0.35, contrast=1.2,
+                     remove_bg=False, title="Word Photo"):
+    """Photo ko aapke words se banata hai: har akshar apni jagah ka rang/shade leta hai.
+    style: "color" (rangeen), "bw" (kala-safed), "dark" (kaale background par).
+    clarity: words ke peeche halki photo kitni dikhe (0 = sirf words)."""
     words = split_words(words) if isinstance(words, str) else list(words)
     if not words:
         raise ValueError("words khali hain")
     x0, y0, x1, y1 = PHOTO_BOX
     bw, bh = x1 - x0, y1 - y0
-    gray = ImageOps.contain(_open_on_white(raw), (bw, bh), Image.LANCZOS).convert("L")
-    iw, ih = gray.size
+    rgb = ImageOps.contain(_open_on_white(raw), (bw, bh), Image.LANCZOS)
+    iw, ih = rgb.size
+    subject = _subject_mask(rgb) if (remove_bg and HAS_CV2) else None
+    a = _prepare_photo(rgb, contrast)
+    lum = (a @ np.array([0.299, 0.587, 0.114], dtype=np.float32))[:, :, None]
+    if style == "bw":
+        a = np.repeat(lum, 3, axis=2)
+    else:
+        a = np.clip(lum + (a - lum) * 1.35, 0, 1)            # rang thode chatak
 
-    cw, chh = size * 0.72, size * 0.98                      # ek akshar ka khana
-    cols, rows = max(1, int(iw / cw)), max(1, int(ih / chh))
-    ox, oy = (iw - cols * cw) / 2, (ih - rows * chh) / 2
-    a = np.asarray(gray.resize((cols, rows), Image.BOX), dtype=np.float32) / 255.0
-    a = np.clip((a - 0.5) * contrast + 0.5, 0, 1)
-    if invert:
-        a = 1 - a
-    dark = 1 - a                                           # 0 = safed, 1 = bilkul kaala
+    if style == "dark":
+        paper = np.array([0.04, 0.04, 0.07], dtype=np.float32)
+        ink = np.clip(0.16 + a * 0.98, 0, 1)                # gehre kapde bhi kaale par dikhen
+    else:
+        paper = np.ones(3, dtype=np.float32)
+        ink = np.power(a, 1.35)                              # akshar gehre, taaki door se photo dikhe
 
-    stream = _clusters(" ".join(words) + " ")
-    L, idx = len(stream), 0
-    big = Image.new("L", (iw * S, ih * S), 255)
-    dr = ImageDraw.Draw(big)
-    for r in range(rows):
-        for c in range(cols):
-            d = float(dark[r, c])
-            if d < 0.1:
-                continue
-            g = " "
-            for _ in range(L):                             # gehre hisse me space chhod do
-                g = stream[idx % L]
-                idx += 1
-                if g != " " or d < 0.45:
-                    break
-            if g == " ":
-                continue
-            lvl = int(d * 7 + 0.5)
-            fs = int(size * (0.42 + 0.085 * lvl) * S)
-            if fs < 6:
-                continue
-            deva = any("\u0900" <= ch <= "\u097f" for ch in g)
-            font = get_hindi_font(fs) if (deva and HAS_HINDI) else get_font(fs)
-            dr.text(((ox + (c + 0.5) * cw) * S, (oy + (r + 0.5) * chh) * S), g,
-                    fill=0, font=font, anchor="mm")
-    art = big.resize((iw, ih), Image.LANCZOS)
+    mask = _word_mask(words, iw, ih, size)
+    under = paper + (a - paper) * clarity
+    art = under * (1 - mask) + ink * mask
+    if subject is not None:
+        art = paper + (art - paper) * subject
+    art = Image.fromarray((np.clip(art, 0, 1) * 255).astype(np.uint8))
 
-    page = Image.new("L", (W, H), 255)
+    page = Image.new("RGB", (W, H), "white")
     page.paste(art, (x0 + (bw - iw) // 2, y0 + (bh - ih) // 2))
     cv_ = Canvas()
     frame(cv_, (title or "Word Photo")[:24], "Word Photo")
-    fr = cv_.img.resize((W, H), Image.LANCZOS).convert("L")
+    fr = cv_.img.resize((W, H), Image.LANCZOS)
     return ImageChops.darker(fr, page)
 
 
@@ -2116,7 +2169,7 @@ def auth_gate():
     _, mid, _ = st.columns([1, 2, 1])
     with mid:
         with st.form("login_form"):
-            lu = st.text_input("Username", key="li_user")
+            lu = st.selectbox("Username", [ADMIN_USER], key="li_user")   # naam apne aap bhara rehta hai
             lp = st.text_input("Password", type="password", key="li_pass")
             go = st.form_submit_button("Login ➡️", type="primary")
         if go:
@@ -2172,8 +2225,11 @@ MODE_WORD = "🔡 Word Photo"
 
 
 @st.cache_data(show_spinner="Words se photo ban rahi hai... ✍️", max_entries=30)
-def word_png(raw, words, size, contrast, invert, title):
-    return to_png(word_photo_sheet(raw, words, size, contrast, invert, title))
+def word_png(raw, words, size, style, clarity, contrast, remove_bg, title):
+    return to_png(word_photo_sheet(raw, words, size, style, clarity, contrast, remove_bg, title))
+
+
+WORD_STYLES = {"🌈 Rangeen": "color", "🖤 Kala-safed": "bw", "🌙 Kaala background": "dark"}
 
 
 def word_ui():
@@ -2184,12 +2240,16 @@ def word_ui():
     words = st.text_area("Words likho (space ya comma se alag; Hindi bhi chalega)",
                          "Papa Mummy Pyaar Khushi Smile", height=90, key="word_words")
     title = st.text_input("Sheet ka title", "Meri Photo", max_chars=24, key="word_title")
+    style = WORD_STYLES[st.radio("Style", list(WORD_STYLES), horizontal=True, key="word_style")]
     s1, s2, s3 = st.columns(3)
-    size = s1.slider("Akshar ka size (chhota = zyada detail)", 10, 40, 16, key="word_size")
-    contrast = s2.slider("Contrast (zyada = gehra)", 0.8, 2.5, 1.4, 0.1, key="word_contrast")
-    invert = s3.checkbox("Ulta karo (andheri photo ke liye)", key="word_invert")
-    st.caption("Tip: saaf, roshan photo jisme chehra/cheez bade ho, sabse achhi banti hai. "
-               "Kam words ho to bhi chalega, wo baar-baar dohraye jaate hain.")
+    size = s1.slider("Akshar ka size (chhota = zyada saaf chehra)", 9, 32, 14, key="word_size")
+    clarity = s2.slider("Peeche halki photo (%)", 0, 60, 35, 5, key="word_clarity") / 100
+    contrast = s3.slider("Contrast (zyada = gehra)", 0.8, 2.0, 1.2, 0.1, key="word_contrast")
+    remove_bg = False
+    if HAS_CV2:
+        remove_bg = st.checkbox("✂️ Background hatao (sirf insaan/cheez rahe)", key="word_bg")
+    st.caption("Tip: paas se li hui, roshan photo sabse achhi banti hai. Sirf words chahiye to "
+               "'Peeche halki photo' 0 kar do.")
     if not split_words(words):
         st.info("✍️ Pehle kuch words likho.")
         return
@@ -2203,7 +2263,7 @@ def word_ui():
     for k, f in enumerate(files[:10]):
         raw = f.getvalue()
         try:
-            png = word_png(raw, words, size, contrast, invert, title)
+            png = word_png(raw, words, size, style, clarity, contrast, remove_bg, title)
         except Exception:
             st.error(f"'{f.name}' photo nahi khul payi. Dusri photo (JPG/PNG) try karo.")
             continue
