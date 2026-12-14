@@ -1812,8 +1812,112 @@ def _word_mask(words, w, h, size):
     return np.asarray(big.resize((w, h), Image.LANCZOS), dtype=np.float32)[:, :, None] / 255.0
 
 
+# ----------------------------------------------------------------- Photo frames
+def _star_pts(x, y, r):
+    return [(x + (r if i % 2 == 0 else r * 0.45) * math.cos(-math.pi / 2 + i * math.pi / 5),
+             y + (r if i % 2 == 0 else r * 0.45) * math.sin(-math.pi / 2 + i * math.pi / 5)) for i in range(10)]
+
+
+def _heart_pts(x, y, r):
+    return [(x + 16 * math.sin(t) ** 3 * r / 16,
+             y - (13 * math.cos(t) - 5 * math.cos(2 * t) - 2 * math.cos(3 * t) - math.cos(4 * t)) * r / 16)
+            for t in [2 * math.pi * i / 50 for i in range(50)]]
+
+
+def _edge_points(x0, y0, x1, y1, step):
+    """Frame ki patti par barabar doori ke points (charo kone shamil)."""
+    nx, ny = max(1, round((x1 - x0) / step)), max(1, round((y1 - y0) / step))
+    pts = [(x0 + (x1 - x0) * i / nx, y) for i in range(nx + 1) for y in (y0, y1)]
+    pts += [(x, y0 + (y1 - y0) * j / ny) for j in range(1, ny) for x in (x0, x1)]
+    return sorted(pts)
+
+
+def framed_photo(art, style, title):
+    """Photo ke charo taraf design wala frame. Frame photo ke size ke hisaab se banta hai."""
+    B = 90                                                   # frame ki chaudai
+    title = (title or "").strip()[:24]
+    th = 150 if title else 0
+    aw, ah = art.size
+    ax, ay = (W - aw) // 2, (H - (ah + th)) // 2
+    x0, y0, x1, y1 = ax - B, ay - B, ax + aw + B, ay + ah + B + th
+    bg = {"gold": "#fbf6ea", "flower": "#eef9ec", "heart": "#fff0f4", "party": "#eef4ff", "polaroid": "#d9d4cc"}[style]
+    big = Image.new("RGB", (W * S, H * S), bg)
+    d = ImageDraw.Draw(big)
+
+    def box(a, b, c, e, fill, rad=0):
+        d.rounded_rectangle([a * S, b * S, c * S, e * S], rad * S, fill=fill)
+
+    def disc(x, y, r, fill):
+        d.ellipse([(x - r) * S, (y - r) * S, (x + r) * S, (y + r) * S], fill=fill)
+
+    def shape(pts, fill):
+        d.polygon([(x * S, y * S) for x, y in pts], fill=fill)
+
+    ring = (x0 + B / 2, y0 + B / 2, x1 - B / 2, y1 - B / 2)  # patti ke beech ki line
+    ink = "#4a2c2a"
+    if style == "gold":
+        layers = ["#6b4a10", "#a9791c", "#d9ab3f", "#f7dc84", "#fff0b0", "#e8bf55", "#b98a25", "#8a6316",
+                  "#d9ab3f", "#f3d478", "#c99a30", "#6b4a10"]
+        for i, c in enumerate(layers):
+            k = i * (B - 16) / len(layers)
+            box(x0 + k, y0 + k, x1 - k, y1 - k, c)
+        for x, y in _edge_points(*ring, 62):
+            disc(x, y, 9, "#8a6316")
+            disc(x - 2, y - 2, 6, "#fff0b0")
+        for x in (ring[0], ring[2]):
+            for y in (ring[1], ring[3]):
+                for r, c in ((48, "#6b4a10"), (42, "#f7dc84"), (26, "#b98a25"), (13, "#fff0b0")):
+                    disc(x, y, r, c)
+        box(ax - 16, ay - 16, ax + aw + 16, ay + ah + th + 16, "#fffaf0")
+        ink = "#6b4a10"
+    elif style == "polaroid":
+        box(x0 + 18, y0 + 24, x1 + 18, y1 + 24, "#aaa49a", 14)
+        box(x0, y0, x1, y1, "#ffffff", 14)
+        for x, y, dx in ((x0 + 40, y0 + 10, 1), (x1 - 40, y0 + 10, -1)):   # tape
+            shape([(x - 70, y + 30 * dx), (x + 40, y - 50 * dx), (x + 70, y - 14 * dx), (x - 40, y + 66 * dx)],
+                  "#f3dfa2")
+    else:
+        edge = {"flower": "#7cc47f", "heart": "#ff8fab", "party": "#6c63ff"}[style]
+        box(x0 - 8, y0 - 8, x1 + 8, y1 + 8, edge, 44)
+        box(x0 + 4, y0 + 4, x1 - 4, y1 - 4, {"flower": "#d8f3d2", "heart": "#ffd6e0", "party": "#2b2d6e"}[style], 36)
+        box(ax - 14, ay - 14, ax + aw + 14, ay + ah + th + 14, "#ffffff", 14)
+        colors = ["#ff5e78", "#ffb703", "#9b5de5", "#3a86ff", "#ff8c42"]
+        for i, (x, y) in enumerate(_edge_points(*ring, 92)):
+            c = colors[i % len(colors)]
+            corner = x in (ring[0], ring[2]) and y in (ring[1], ring[3])
+            if style == "flower":
+                r = 34 if corner else 22
+                disc(x + r, y + r * 0.7, r * 0.55, "#57a85c")
+                for k in range(6):
+                    a = k * math.pi / 3 + i
+                    disc(x + math.cos(a) * r, y + math.sin(a) * r, r * 0.68, c)
+                disc(x, y, r * 0.7, "#fff3b0")
+            elif style == "heart":
+                r = 56 if corner else 30 if i % 2 else 22
+                shape(_heart_pts(x, y, r), ["#e5383b", "#ff4d6d", "#ff758f"][i % 3])
+                disc(x - r * 0.45, y - r * 0.35, r * 0.13, "#ffe0e9")
+            else:
+                if corner or i % 2 == 0:
+                    shape(_star_pts(x, y, 56 if corner else 34), "#ffd60a" if corner else c)
+                else:
+                    disc(x, y, 15, c)
+        ink = {"flower": "#2f6b35", "heart": "#c9184a", "party": "#3d348b"}[style]
+
+    if title:
+        deva = any("\u0900" <= ch <= "\u097f" for ch in title)
+        get = get_hindi_font if (deva and HAS_HINDI) else get_font
+        size = 76
+        while size > 30 and get(size * S).getlength(title) > (aw - 30) * S:
+            size -= 4
+        d.text((W // 2 * S, (ay + ah + th / 2 + 8) * S), title, fill=ink, font=get(size * S), anchor="mm")
+
+    page = big.resize((W, H), Image.LANCZOS)
+    page.paste(art, (ax, ay))
+    return page
+
+
 def word_photo_sheet(raw, words, size=14, style="color", clarity=0.35, contrast=1.2,
-                     remove_bg=False, title="Word Photo"):
+                     remove_bg=False, title="Word Photo", border="gold"):
     """Photo ko aapke words se banata hai: har akshar apni jagah ka rang/shade leta hai.
     style: "color" (rangeen), "bw" (kala-safed), "dark" (kaale background par).
     clarity: words ke peeche halki photo kitni dikhe (0 = sirf words)."""
@@ -1822,6 +1926,8 @@ def word_photo_sheet(raw, words, size=14, style="color", clarity=0.35, contrast=
         raise ValueError("words khali hain")
     x0, y0, x1, y1 = PHOTO_BOX
     bw, bh = x1 - x0, y1 - y0
+    if border != "sheet":                                    # design frame ke andar ki jagah
+        bw, bh = W - 280, H - 450
     rgb = ImageOps.contain(_open_on_white(raw), (bw, bh), Image.LANCZOS)
     iw, ih = rgb.size
     subject = _subject_mask(rgb) if (remove_bg and HAS_CV2) else None
@@ -1838,6 +1944,8 @@ def word_photo_sheet(raw, words, size=14, style="color", clarity=0.35, contrast=
     else:
         paper = np.ones(3, dtype=np.float32)
         ink = np.power(a, 1.35)                              # akshar gehre, taaki door se photo dikhe
+        ink_lum = ink @ np.array([0.299, 0.587, 0.114], dtype=np.float32)
+        ink = ink * np.minimum(1.0, 0.68 / np.maximum(ink_lum, 1e-3))[:, :, None]   # gore chehre par bhi words dikhen
 
     mask = _word_mask(words, iw, ih, size)
     under = paper + (a - paper) * clarity
@@ -1846,6 +1954,8 @@ def word_photo_sheet(raw, words, size=14, style="color", clarity=0.35, contrast=
         art = paper + (art - paper) * subject
     art = Image.fromarray((np.clip(art, 0, 1) * 255).astype(np.uint8))
 
+    if border != "sheet":
+        return framed_photo(art, border, title)
     page = Image.new("RGB", (W, H), "white")
     page.paste(art, (x0 + (bw - iw) // 2, y0 + (bh - ih) // 2))
     cv_ = Canvas()
@@ -2225,11 +2335,15 @@ MODE_WORD = "🔡 Word Photo"
 
 
 @st.cache_data(show_spinner="Words se photo ban rahi hai... ✍️", max_entries=30)
-def word_png(raw, words, size, style, clarity, contrast, remove_bg, title):
-    return to_png(word_photo_sheet(raw, words, size, style, clarity, contrast, remove_bg, title))
+def word_png(raw, words, size, style, clarity, contrast, remove_bg, title, border):
+    return to_png(word_photo_sheet(raw, words, size, style, clarity, contrast, remove_bg, title, border))
 
 
 WORD_STYLES = {"🌈 Rangeen": "color", "🖤 Kala-safed": "bw", "🌙 Kaala background": "dark"}
+
+
+WORD_FRAMES = {"🏆 Golden": "gold", "🌸 Phool": "flower", "💖 Dil": "heart", "🎉 Party": "party",
+               "📸 Polaroid": "polaroid", "📝 Drawing sheet": "sheet"}
 
 
 def word_ui():
@@ -2240,11 +2354,12 @@ def word_ui():
     words = st.text_area("Words likho (space ya comma se alag; Hindi bhi chalega)",
                          "Papa Mummy Pyaar Khushi Smile", height=90, key="word_words")
     title = st.text_input("Sheet ka title", "Meri Photo", max_chars=24, key="word_title")
+    border = WORD_FRAMES[st.radio("Frame chuno", list(WORD_FRAMES), horizontal=True, key="word_frame")]
     style = WORD_STYLES[st.radio("Style", list(WORD_STYLES), horizontal=True, key="word_style")]
     s1, s2, s3 = st.columns(3)
     size = s1.slider("Akshar ka size (chhota = zyada saaf chehra)", 9, 32, 14, key="word_size")
     clarity = s2.slider("Peeche halki photo (%)", 0, 60, 35, 5, key="word_clarity") / 100
-    contrast = s3.slider("Contrast (zyada = gehra)", 0.8, 2.0, 1.2, 0.1, key="word_contrast")
+    contrast = s3.slider("Contrast (zyada = gehra)", 0.8, 1.5, 1.1, 0.1, key="word_contrast")
     remove_bg = False
     if HAS_CV2:
         remove_bg = st.checkbox("✂️ Background hatao (sirf insaan/cheez rahe)", key="word_bg")
@@ -2263,7 +2378,7 @@ def word_ui():
     for k, f in enumerate(files[:10]):
         raw = f.getvalue()
         try:
-            png = word_png(raw, words, size, style, clarity, contrast, remove_bg, title)
+            png = word_png(raw, words, size, style, clarity, contrast, remove_bg, title, border)
         except Exception:
             st.error(f"'{f.name}' photo nahi khul payi. Dusri photo (JPG/PNG) try karo.")
             continue
@@ -2273,7 +2388,7 @@ def word_ui():
         b.image(png, caption="Words se bani photo")
         d1, d2, d3 = b.columns(3)
         stem = f"word_photo_{k + 1}"
-        d1.download_button("⬇️ Image (PNG)", png, file_name=f"{stem}.png", mime="image/png", key=f"wp_png_{k}")
+        d1.download_button("⬇️ PNG", png, file_name=f"{stem}.png", mime="image/png", key=f"wp_png_{k}")
         d2.download_button("📄 PDF", make_pdf([png]), file_name=f"{stem}.pdf", mime="application/pdf",
                            key=f"wp_pdf_{k}")
         with d3:
