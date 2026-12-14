@@ -1715,6 +1715,92 @@ def photo_sheet(raw, detail=5, thick=2, level=5, title="Meri Drawing", style=0):
     return ImageChops.darker(fr, page)
 
 
+
+# ----------------------------------------------------------------- Word Photo (words se photo)
+import re
+import unicodedata
+
+
+def _clusters(text):
+    """Text ko akshar-tukdon me todta hai (matra/halant pichhle akshar ke saath jude rehte hain)."""
+    out = []
+    for ch in text:
+        if out and (unicodedata.category(ch).startswith("M") or ch in "\u200d\u200c"
+                    or out[-1].endswith("\u094d")):
+            out[-1] += ch
+        else:
+            out.append(ch)
+    return out
+
+
+def split_words(text):
+    return [w for w in re.split(r"[\s,;]+", text or "") if w]
+
+
+def _open_on_white(raw):
+    im = ImageOps.exif_transpose(Image.open(io.BytesIO(raw)))
+    im.thumbnail((2400, 2400))
+    im = im.convert("RGBA")
+    bg = Image.new("RGBA", im.size, (255, 255, 255, 255))
+    bg.alpha_composite(im)
+    return bg.convert("RGB")
+
+
+def word_photo_sheet(raw, words, size=20, contrast=1.4, invert=False, title="Word Photo"):
+    """Photo ko aapke diye words se banata hai: photo ke gehre hisse me bade akshar,
+    halke hisse me chhote akshar, safed hisse me kuch nahi."""
+    words = split_words(words) if isinstance(words, str) else list(words)
+    if not words:
+        raise ValueError("words khali hain")
+    x0, y0, x1, y1 = PHOTO_BOX
+    bw, bh = x1 - x0, y1 - y0
+    gray = ImageOps.contain(_open_on_white(raw), (bw, bh), Image.LANCZOS).convert("L")
+    iw, ih = gray.size
+
+    cw, chh = size * 0.72, size * 0.98                      # ek akshar ka khana
+    cols, rows = max(1, int(iw / cw)), max(1, int(ih / chh))
+    ox, oy = (iw - cols * cw) / 2, (ih - rows * chh) / 2
+    a = np.asarray(gray.resize((cols, rows), Image.BOX), dtype=np.float32) / 255.0
+    a = np.clip((a - 0.5) * contrast + 0.5, 0, 1)
+    if invert:
+        a = 1 - a
+    dark = 1 - a                                           # 0 = safed, 1 = bilkul kaala
+
+    stream = _clusters(" ".join(words) + " ")
+    L, idx = len(stream), 0
+    big = Image.new("L", (iw * S, ih * S), 255)
+    dr = ImageDraw.Draw(big)
+    for r in range(rows):
+        for c in range(cols):
+            d = float(dark[r, c])
+            if d < 0.1:
+                continue
+            g = " "
+            for _ in range(L):                             # gehre hisse me space chhod do
+                g = stream[idx % L]
+                idx += 1
+                if g != " " or d < 0.45:
+                    break
+            if g == " ":
+                continue
+            lvl = int(d * 7 + 0.5)
+            fs = int(size * (0.42 + 0.085 * lvl) * S)
+            if fs < 6:
+                continue
+            deva = any("\u0900" <= ch <= "\u097f" for ch in g)
+            font = get_hindi_font(fs) if (deva and HAS_HINDI) else get_font(fs)
+            dr.text(((ox + (c + 0.5) * cw) * S, (oy + (r + 0.5) * chh) * S), g,
+                    fill=0, font=font, anchor="mm")
+    art = big.resize((iw, ih), Image.LANCZOS)
+
+    page = Image.new("L", (W, H), 255)
+    page.paste(art, (x0 + (bw - iw) // 2, y0 + (bh - ih) // 2))
+    cv_ = Canvas()
+    frame(cv_, (title or "Word Photo")[:24], "Word Photo")
+    fr = cv_.img.resize((W, H), Image.LANCZOS).convert("L")
+    return ImageChops.darker(fr, page)
+
+
 # ===== UI =====================================================================
 st.set_page_config(page_title="Drawing Book", page_icon="🎨", layout="wide")
 
@@ -1960,6 +2046,193 @@ def photo_ui():
                            file_name="photo_outlines.pdf", mime="application/pdf", key="ph_all")
 
 
+
+# ===== Login / Signup ===========================================================
+import base64
+import hashlib
+import hmac
+import json
+import time
+import streamlit.components.v1 as components
+
+USERS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "users.json")
+USER_RE = re.compile(r"^[A-Za-z0-9_]{3,20}$")
+
+
+def _load_users():
+    try:
+        with open(USERS_FILE, encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def _save_users(users):
+    tmp = USERS_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(users, f)
+    os.replace(tmp, USERS_FILE)
+
+
+def _hash_pw(pw, salt):
+    return hashlib.pbkdf2_hmac("sha256", pw.encode("utf-8"), bytes.fromhex(salt), 200_000).hex()
+
+
+def register_user(name, pw, pw2):
+    name = (name or "").strip()
+    if not USER_RE.match(name):
+        return False, "Username 3-20 akshar ka ho: sirf English letters, number ya _ ."
+    if len(pw or "") < 6:
+        return False, "Password kam se kam 6 akshar ka rakho."
+    if pw != pw2:
+        return False, "Dono password same nahi hain."
+    users = _load_users()
+    if name.lower() in users:
+        return False, "Ye username pehle se hai. Dusra chuno."
+    salt = os.urandom(16).hex()
+    users[name.lower()] = {"display": name, "salt": salt, "hash": _hash_pw(pw, salt)}
+    _save_users(users)
+    return True, name
+
+
+def check_login(name, pw):
+    u = _load_users().get((name or "").strip().lower())
+    if not u:
+        _hash_pw(pw or "", os.urandom(16).hex())          # timing barabar rakhne ke liye
+        return None
+    return u["display"] if hmac.compare_digest(_hash_pw(pw or "", u["salt"]), u["hash"]) else None
+
+
+def auth_gate():
+    """Login na ho to login page dikhao aur baaki app roko."""
+    if st.session_state.get("user"):
+        return
+    st.title("🎨 Bacho ki Drawing Book 🌈")
+    st.write("Aage jaane ke liye login karo ya naya account banao. 🔐")
+    _, mid, _ = st.columns([1, 2, 1])
+    with mid:
+        t_login, t_new = st.tabs(["🔑 Login", "✨ Naya account"])
+        with t_login:
+            with st.form("login_form"):
+                lu = st.text_input("Username", key="li_user")
+                lp = st.text_input("Password", type="password", key="li_pass")
+                go = st.form_submit_button("Login ➡️", type="primary")
+            if go:
+                wait = st.session_state.get("lock_until", 0) - time.time()
+                if wait > 0:
+                    st.error(f"Bahut galat try ho gaye. {int(wait) + 1} second baad dobara try karo.")
+                else:
+                    who = check_login(lu, lp)
+                    if who:
+                        st.session_state.user = who
+                        st.session_state.fails = 0
+                        st.rerun()
+                    st.session_state.fails = st.session_state.get("fails", 0) + 1
+                    if st.session_state.fails >= 5:
+                        st.session_state.lock_until = time.time() + 30
+                        st.session_state.fails = 0
+                    st.error("Username ya password galat hai.")
+        with t_new:
+            with st.form("signup_form"):
+                nu = st.text_input("Naya username", key="su_user")
+                np1 = st.text_input("Password (kam se kam 6 akshar)", type="password", key="su_p1")
+                np2 = st.text_input("Password dobara likho", type="password", key="su_p2")
+                mk = st.form_submit_button("Account banao ✨", type="primary")
+            if mk:
+                ok, msg = register_user(nu, np1, np2)
+                if ok:
+                    st.session_state.user = msg
+                    st.rerun()
+                st.error(msg)
+    st.stop()
+
+
+def cb_logout():
+    for k in list(st.session_state.keys()):
+        del st.session_state[k]
+
+
+# ===== Print button (browser ka print dialog) ====================================
+def print_button(png, label="🖨️ Print karo", key="p"):
+    b64 = base64.b64encode(png).decode()
+    html = f"""
+<button id="pb_{key}" style="width:100%;border-radius:999px;border:4px solid #fff;font-weight:800;
+ font-size:19px;padding:11px 8px;color:#fff;cursor:pointer;font-family:'Baloo 2','Comic Sans MS',sans-serif;
+ background:linear-gradient(135deg,#f5b700,#ff9966);box-shadow:0 6px 0 rgba(160,100,10,.4);">{label}</button>
+<script>
+document.getElementById("pb_{key}").onclick = function () {{
+  var f = document.createElement("iframe");
+  f.style.cssText = "position:fixed;right:0;bottom:0;width:0;height:0;border:0;";
+  document.body.appendChild(f);
+  var d = f.contentWindow.document;
+  d.open();
+  d.write('<html><head><style>@page{{size:A4;margin:0}}html,body{{margin:0}}img{{width:100%;display:block}}</style></head>'
+        + '<body><img id="i" src="data:image/png;base64,{b64}"></body></html>');
+  d.close();
+  var im = d.getElementById("i");
+  var go = function () {{ f.contentWindow.focus(); f.contentWindow.print(); }};
+  if (im.complete) {{ go(); }} else {{ im.onload = go; }}
+}};
+</script>"""
+    components.html(html, height=72)
+
+
+# ===== Word Photo UI ============================================================
+MODE_WORD = "🔡 Word Photo"
+
+
+@st.cache_data(show_spinner="Words se photo ban rahi hai... ✍️", max_entries=30)
+def word_png(raw, words, size, contrast, invert, title):
+    return to_png(word_photo_sheet(raw, words, size, contrast, invert, title))
+
+
+def word_ui():
+    st.title("🔡 Words se Photo")
+    st.write("Photo upload karo aur kuch words likho — hum wahi photo **un words se hi** bana denge. ✍️🖼️")
+    files = st.file_uploader("Photo chuno (ek ya kai)", type=["png", "jpg", "jpeg", "webp", "bmp"],
+                             accept_multiple_files=True, key="word_files")
+    words = st.text_area("Words likho (space ya comma se alag; Hindi bhi chalega)",
+                         "Papa Mummy Pyaar Khushi Smile", height=90, key="word_words")
+    title = st.text_input("Sheet ka title", "Meri Photo", max_chars=24, key="word_title")
+    s1, s2, s3 = st.columns(3)
+    size = s1.slider("Akshar ka size (chhota = zyada detail)", 10, 40, 16, key="word_size")
+    contrast = s2.slider("Contrast (zyada = gehra)", 0.8, 2.5, 1.4, 0.1, key="word_contrast")
+    invert = s3.checkbox("Ulta karo (andheri photo ke liye)", key="word_invert")
+    st.caption("Tip: saaf, roshan photo jisme chehra/cheez bade ho, sabse achhi banti hai. "
+               "Kam words ho to bhi chalega, wo baar-baar dohraye jaate hain.")
+    if not split_words(words):
+        st.info("✍️ Pehle kuch words likho.")
+        return
+    if re.search(r"[\u0900-\u097f]", words) and not HAS_HINDI:
+        st.warning("Hindi font nahi mila, isliye Hindi words sahi nahi dikhenge. "
+                   "`fonts/` folder me Devanagari font rakho.")
+    if not files:
+        st.info("⬆️ Upar photo upload karo.")
+        return
+    pngs = []
+    for k, f in enumerate(files[:10]):
+        raw = f.getvalue()
+        try:
+            png = word_png(raw, words, size, contrast, invert, title)
+        except Exception:
+            st.error(f"'{f.name}' photo nahi khul payi. Dusri photo (JPG/PNG) try karo.")
+            continue
+        pngs.append(png)
+        a, b = st.columns(2)
+        a.image(raw, caption=f"Original: {f.name}")
+        b.image(png, caption="Words se bani photo")
+        d1, d2, d3 = b.columns(3)
+        stem = f"word_photo_{k + 1}"
+        d1.download_button("⬇️ Image (PNG)", png, file_name=f"{stem}.png", mime="image/png", key=f"wp_png_{k}")
+        d2.download_button("📄 PDF", make_pdf([png]), file_name=f"{stem}.pdf", mime="application/pdf",
+                           key=f"wp_pdf_{k}")
+        with d3:
+            print_button(png, key=f"w{k}")
+    if len(pngs) > 1:
+        st.download_button(f"📦 Sab {len(pngs)} sheets ek PDF me", make_pdf(pngs),
+                           file_name="word_photos.pdf", mime="application/pdf", key="wp_all")
+
+
 if "chosen" not in st.session_state:
     st.session_state.chosen = THEME_NAMES[:]
 if "view" not in st.session_state:
@@ -1968,8 +2241,15 @@ if "sheet_no" not in st.session_state:
     cb_random()
 
 inject_css()
-st.radio("Kya karna hai?", [MODE_DRAW, MODE_NUM, MODE_ABC, MODE_HINDI, MODE_PHOTO], key="mode",
+auth_gate()                                   # login na ho to yahin ruk jaata hai
+_u1, _u2 = st.columns([5, 1])
+_u1.write(f"👋 Namaste, **{st.session_state.user}**!")
+_u2.button("🚪 Logout", on_click=cb_logout, key="logout_btn")
+st.radio("Kya karna hai?", [MODE_DRAW, MODE_NUM, MODE_ABC, MODE_HINDI, MODE_PHOTO, MODE_WORD], key="mode",
          horizontal=True, label_visibility="collapsed")
+if st.session_state.mode == MODE_WORD:
+    word_ui()
+    st.stop()
 if st.session_state.mode == MODE_PHOTO:
     photo_ui()
     st.stop()
