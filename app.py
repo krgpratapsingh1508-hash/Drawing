@@ -2095,12 +2095,16 @@ def register_user(name, pw, pw2):
     return True, name
 
 
+ADMIN_USER = "admin"
+ADMIN_SALT = "dd1d8b0951b71c5d61f6095ba0bf0f7a"
+ADMIN_HASH = "564a5ee00824e85eb7ca2cfb0ec2afc7f76847d18bf3848174d5b1cbb4947fe3"
+
+
 def check_login(name, pw):
-    u = _load_users().get((name or "").strip().lower())
-    if not u:
-        _hash_pw(pw or "", os.urandom(16).hex())          # timing barabar rakhne ke liye
-        return None
-    return u["display"] if hmac.compare_digest(_hash_pw(pw or "", u["salt"]), u["hash"]) else None
+    """Sirf ek fixed account: admin."""
+    ok_user = hmac.compare_digest((name or "").strip().lower(), ADMIN_USER)
+    ok_pw = hmac.compare_digest(_hash_pw(pw or "", ADMIN_SALT), ADMIN_HASH)
+    return ADMIN_USER if (ok_user and ok_pw) else None
 
 
 def auth_gate():
@@ -2108,42 +2112,28 @@ def auth_gate():
     if st.session_state.get("user"):
         return
     st.title("🎨 Bacho ki Drawing Book 🌈")
-    st.write("Aage jaane ke liye login karo ya naya account banao. 🔐")
+    st.write("Aage jaane ke liye login karo. 🔐")
     _, mid, _ = st.columns([1, 2, 1])
     with mid:
-        t_login, t_new = st.tabs(["🔑 Login", "✨ Naya account"])
-        with t_login:
-            with st.form("login_form"):
-                lu = st.text_input("Username", key="li_user")
-                lp = st.text_input("Password", type="password", key="li_pass")
-                go = st.form_submit_button("Login ➡️", type="primary")
-            if go:
-                wait = st.session_state.get("lock_until", 0) - time.time()
-                if wait > 0:
-                    st.error(f"Bahut galat try ho gaye. {int(wait) + 1} second baad dobara try karo.")
-                else:
-                    who = check_login(lu, lp)
-                    if who:
-                        st.session_state.user = who
-                        st.session_state.fails = 0
-                        st.rerun()
-                    st.session_state.fails = st.session_state.get("fails", 0) + 1
-                    if st.session_state.fails >= 5:
-                        st.session_state.lock_until = time.time() + 30
-                        st.session_state.fails = 0
-                    st.error("Username ya password galat hai.")
-        with t_new:
-            with st.form("signup_form"):
-                nu = st.text_input("Naya username", key="su_user")
-                np1 = st.text_input("Password (kam se kam 6 akshar)", type="password", key="su_p1")
-                np2 = st.text_input("Password dobara likho", type="password", key="su_p2")
-                mk = st.form_submit_button("Account banao ✨", type="primary")
-            if mk:
-                ok, msg = register_user(nu, np1, np2)
-                if ok:
-                    st.session_state.user = msg
+        with st.form("login_form"):
+            lu = st.text_input("Username", key="li_user")
+            lp = st.text_input("Password", type="password", key="li_pass")
+            go = st.form_submit_button("Login ➡️", type="primary")
+        if go:
+            wait = st.session_state.get("lock_until", 0) - time.time()
+            if wait > 0:
+                st.error(f"Bahut galat try ho gaye. {int(wait) + 1} second baad dobara try karo.")
+            else:
+                who = check_login(lu, lp)
+                if who:
+                    st.session_state.user = who
+                    st.session_state.fails = 0
                     st.rerun()
-                st.error(msg)
+                st.session_state.fails = st.session_state.get("fails", 0) + 1
+                if st.session_state.fails >= 5:
+                    st.session_state.lock_until = time.time() + 30
+                    st.session_state.fails = 0
+                st.error("Username ya password galat hai.")
     st.stop()
 
 
